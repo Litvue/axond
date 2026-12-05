@@ -109,15 +109,15 @@ export function openSqliteStore(path: string, metrics?: StoreMetrics): Store {
   }
   let chain: Promise<unknown> = Promise.resolve();
   const lock = <T>(operation: StoreOperation | null, fn: () => T): Promise<T> => {
-    const called = Date.now();
+    const called = performance.now();
     const run = chain.then(() => {
-      const acquired = Date.now();
+      const acquired = performance.now();
       try {
         const value = fn();
-        recordStoreCall(metrics, "sqlite", operation, acquired - called, Date.now() - acquired, "ok");
+        recordStoreCall(metrics, "sqlite", operation, acquired - called, performance.now() - acquired, "ok");
         return value;
       } catch (error) {
-        recordStoreCall(metrics, "sqlite", operation, acquired - called, Date.now() - acquired, "error");
+        recordStoreCall(metrics, "sqlite", operation, acquired - called, performance.now() - acquired, "error");
         if (error instanceof GatewayFailure || error instanceof StoreFailure) {
           throw error;
         }
@@ -327,9 +327,9 @@ export function openSqliteStore(path: string, metrics?: StoreMetrics): Store {
     },
     async summarizeUsage(namespace, period) {
       if (path !== ":memory:") {
-        const called = Date.now();
+        const called = performance.now();
         const execute = async () => {
-          const acquired = Date.now();
+          const acquired = performance.now();
           let outcome: "ok" | "error" = "error";
           try {
             await lock("namespace_read", () => { if (!readNamespace(db, namespace)) throw new GatewayFailure("unknown_namespace", 404, "unknown namespace"); });
@@ -337,7 +337,7 @@ export function openSqliteStore(path: string, metrics?: StoreMetrics): Store {
             outcome = "ok";
             return result;
           } finally {
-            recordStoreCall(metrics, "sqlite", "usage_summary", acquired - called, Date.now() - acquired, outcome);
+            recordStoreCall(metrics, "sqlite", "usage_summary", acquired - called, performance.now() - acquired, outcome);
           }
         };
         const task = pendingSummaries++ === 0 ? execute() : summaryTail.then(execute);

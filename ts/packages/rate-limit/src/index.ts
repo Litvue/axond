@@ -54,7 +54,7 @@ export function rateLimitExtension(options: RateLimitOptions): AxondExtension {
 }
 
 function isolateAllow(counters: Counters, namespace: string, options: RateLimitOptions): boolean {
-  const now = Date.now();
+  const now = performance.now();
   const slot = counters.get(namespace);
   if (!slot || slot.resetAt <= now) {
     counters.set(namespace, { count: 1, resetAt: now + options.windowMs });

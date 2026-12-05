@@ -192,7 +192,7 @@ export function createAdmission(limits: AdmissionLimits) {
         oldest = entry.enqueuedAt;
       }
     }
-    return Math.max(0, Date.now() - oldest);
+    return Math.max(0, Math.floor(performance.now()) - oldest);
   };
   const observeAge = (metrics: MetricSink | undefined) => {
     metrics?.set?.("axond.settlement.oldest_pending_age", oldestPendingAgeMs());
@@ -209,7 +209,7 @@ export function createAdmission(limits: AdmissionLimits) {
   const enqueueSpawned = (): number => {
     const id = sequence;
     sequence += 1;
-    backlog.push({ id, enqueuedAt: Date.now() });
+    backlog.push({ id, enqueuedAt: Math.floor(performance.now()) });
     return id;
   };
   const dequeueSpawned = (id: number) => {

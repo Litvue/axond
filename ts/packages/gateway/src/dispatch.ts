@@ -388,7 +388,7 @@ export async function callUpstream(input: {
   clientSignal?: AbortSignal;
 }): Promise<{ response: Response; usage: UsageTokens }> {
   const transport = withTransportDefaults(input.transport);
-  const now = input.now ?? Date.now;
+  const now = input.now ?? (() => performance.now());
   const usage = emptyUsage();
   const current = now();
   const deadlineAt = input.deadlineAt ?? failoverDeadline(current, transport.overallTimeoutMs);
@@ -473,7 +473,7 @@ export async function callUpstream(input: {
     input.maxStreamBytes === undefined ? 64 * 1024 * 1024 : input.maxStreamBytes,
     input.onDownstreamFirstToken,
     input.onUpstreamFirstToken,
-    input.clockStartedMs ?? now(),
+    input.clockStartedMs ?? performance.now(),
     input.onTerminalRemain,
     input.clientSignal,
   );
@@ -547,7 +547,7 @@ function relayStream(
   maxStreamBytes: number | null = 64 * 1024 * 1024,
   onDownstreamFirstToken?: (elapsedMs: number) => void,
   onUpstreamFirstToken?: (elapsedMs: number) => void,
-  clockStartedMs: number = Date.now(),
+  clockStartedMs: number = performance.now(),
   onTerminalRemain?: (bound: "grace" | "duration") => void,
   clientSignal?: AbortSignal,
 ): ReadableStream<Uint8Array> {
@@ -556,7 +556,7 @@ function relayStream(
   let pending = "";
   let openBytes = 0;
   let inflight: Promise<ReadableStreamReadResult<Uint8Array>> | null = null;
-  let readStartedAt = Date.now();
+  let readStartedAt = performance.now();
   let keepaliveAt = readStartedAt;
   let terminalAt: number | null = null;
   let done = false;
@@ -565,7 +565,7 @@ function relayStream(
   const held: Uint8Array[] = [];
   let heldBytes = 0;
   let relayedBytes = 0;
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   const durationAt = maxStreamDurationMs !== null && maxStreamDurationMs > 0
     ? startedAt + maxStreamDurationMs
     : null;
@@ -586,7 +586,7 @@ function relayStream(
       return;
     }
     sawDownstream = true;
-    onDownstreamFirstToken?.(Math.max(0, Date.now() - clockStartedMs));
+    onDownstreamFirstToken?.(Math.max(0, Math.round(performance.now() - clockStartedMs)));
   };
   const markUpstream = (text: string) => {
     if (sawUpstream) {
@@ -597,7 +597,7 @@ function relayStream(
       return;
     }
     sawUpstream = true;
-    onUpstreamFirstToken?.(Math.max(0, Date.now() - clockStartedMs));
+    onUpstreamFirstToken?.(Math.max(0, Math.round(performance.now() - clockStartedMs)));
   };
   const note = (text: string) => {
     noteSseChunk(route, usage, text);
@@ -691,7 +691,7 @@ function relayStream(
     const merged = concatBytes(held, heldBytes);
     const text = new TextDecoder().decode(merged);
     if (terminalAt === null && sseTerminalSeen(route, pending + text)) {
-      terminalAt = Date.now();
+      terminalAt = performance.now();
     }
     note(pending + text);
     pending = terminalAt === null ? tail(pending + text) : "";
@@ -733,7 +733,7 @@ function relayStream(
       }
       let value: Uint8Array | null | "keepalive" | "duration";
       try {
-        if (inflight === null) readStartedAt = Date.now();
+        if (inflight === null) readStartedAt = performance.now();
         value = await readWithIdle(reader, () => inflight, (next) => {
           inflight = next;
         }, transport.streamIdleTimeoutMs, readStartedAt, keepaliveAt, (at) => { keepaliveAt = at; }, controller, () => (
@@ -803,7 +803,7 @@ function relayStream(
         failBound(controller, "stream exceeded the gateway's maximum stream size");
         return;
       }
-      keepaliveAt = Date.now();
+      keepaliveAt = performance.now();
       if (!committed && onBeforeContentRateLimit) {
         held.push(value);
         heldBytes += value.length;
@@ -863,7 +863,7 @@ function relayStream(
       const buffered = pending + piece;
       const limited = consider(piece);
       if (terminalAt === null && sseTerminalSeen(route, buffered)) {
-        terminalAt = Date.now();
+        terminalAt = performance.now();
       }
       markUpstream(buffered);
       note(buffered);
@@ -1085,7 +1085,7 @@ async function readWithIdle(
   const started = readStartedAt;
   let lastKeepalive = keepaliveAt;
   for (;;) {
-    const now = Date.now();
+    const now = performance.now();
     const idleLeft = idleMs - (now - started);
     const terminalDeadline = graceAt();
     const graceLeft = terminalDeadline === null ? Number.POSITIVE_INFINITY : terminalDeadline - now;
@@ -1112,7 +1112,7 @@ async function readWithIdle(
       }
       throw timeoutFailure("stream_idle", "phase", idleMs, onTimeout);
     }
-    const untilKeepalive = terminalDeadline === null ? 15_000 - (Date.now() - lastKeepalive) : Number.POSITIVE_INFINITY;
+    const untilKeepalive = terminalDeadline === null ? 15_000 - (performance.now() - lastKeepalive) : Number.POSITIVE_INFINITY;
     const wait = Math.max(1, Math.min(budget, untilKeepalive));
     const result = await Promise.race([
       read.then((chunk) => ({ kind: "chunk" as const, chunk })),
@@ -1122,8 +1122,8 @@ async function readWithIdle(
       setCurrent(null);
       return result.chunk.done ? null : result.chunk.value;
     }
-    if (terminalDeadline === null && Date.now() - lastKeepalive >= 15_000) {
-      lastKeepalive = Date.now();
+    if (terminalDeadline === null && performance.now() - lastKeepalive >= 15_000) {
+      lastKeepalive = performance.now();
       onKeepalive(lastKeepalive);
       controller.enqueue(KEEPALIVE);
       return "keepalive";
@@ -1245,11 +1245,11 @@ async function readErrorBody(response: Response, limit: number, timeoutMs: numbe
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
-  const started = Date.now();
+  const started = performance.now();
   const finish = () => new TextDecoder().decode(concatBytes(chunks, total));
   try {
     for (;;) {
-      const remaining = timeoutMs - (Date.now() - started);
+      const remaining = timeoutMs - (performance.now() - started);
       if (remaining <= 0) {
         await reader.cancel().catch(() => undefined);
         return "";
@@ -1305,9 +1305,9 @@ async function readLimitedBytes(
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
-  const started = Date.now();
+  const started = performance.now();
   for (;;) {
-    const remaining = budget.ms - (Date.now() - started);
+    const remaining = budget.ms - (performance.now() - started);
     if (remaining <= 0) {
       await reader.cancel().catch(() => undefined);
       throw timeoutFailure("buffered_body", budget.bound, budget.ms, onTimeout);
