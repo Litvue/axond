@@ -191,10 +191,10 @@ async function main(): Promise<void> {
     if (deadlineTimer) {
       clearTimeout(deadlineTimer);
     }
-    const started = Date.now();
+    const started = performance.now();
     const deadline = started + config.shutdown.flushTimeoutMs;
     const settleShareMs = flushSettleShare(config.shutdown.flushTimeoutMs);
-    const leftovers = await admission.awaitIdle(Math.min(settleShareMs, remainingMs(deadline, Date.now())));
+    const leftovers = await admission.awaitIdle(Math.min(settleShareMs, remainingMs(deadline, performance.now())));
     const inFlight = admission.inFlightRequests();
     if (leftovers.spawned > 0) {
       metrics.record("axond.shutdown.abandoned_settlements", leftovers.spawned);
@@ -213,9 +213,9 @@ async function main(): Promise<void> {
       };
       writeLog(unsettled);
     }
-    const usageFlushed = await usageDelivery.flush(remainingMs(deadline, Date.now()));
-    await closeWithin(remainingMs(deadline, Date.now()), closeStore);
-    const telemetryFlushed = await background.drain(remainingMs(deadline, Date.now()));
+    const usageFlushed = await usageDelivery.flush(remainingMs(deadline, performance.now()));
+    await closeWithin(remainingMs(deadline, performance.now()), closeStore);
+    const telemetryFlushed = await background.drain(remainingMs(deadline, performance.now()));
     if (!telemetryFlushed) {
       writeLog({ msg: "telemetry_flush", outcome: "timeout" });
     }

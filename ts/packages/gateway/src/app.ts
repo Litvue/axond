@@ -108,7 +108,8 @@ export function createAxond(opts: AxondOptions): Hono<AxondEnv> {
   const app = new Hono<AxondEnv>();
   if (opts.metrics || opts.telemetry || opts.onLog) {
     app.use("*", async (c, next) => {
-      const started = Date.now();
+      const started = performance.now();
+      const startedWallMs = Date.now();
       const trace = opts.telemetry || opts.onLog ? beginTrace(c.req.header("traceparent")) : undefined;
       if (trace && opts.telemetry) {
         requestTrace.set(c.req.raw, trace);
@@ -125,11 +126,13 @@ export function createAxond(opts: AxondOptions): Hono<AxondEnv> {
           },
           secretValues(opts),
         );
+        const nowMono = performance.now();
+        const durationMs = Math.max(0, Math.round(nowMono - started));
         opts.metrics?.record("axond.http.server.requests", 1, httpAttributes);
-        opts.metrics?.record("axond.http.server.duration", Date.now() - started, httpAttributes);
+        opts.metrics?.record("axond.http.server.duration", durationMs, httpAttributes);
         admission.observeAge(opts.metrics);
         const axond = readAxond(c);
-        const ended = Date.now();
+        const endedWallMs = Date.now();
         opts.onLog?.(
           requestLog(
             axond,
@@ -138,9 +141,9 @@ export function createAxond(opts: AxondOptions): Hono<AxondEnv> {
               method: httpAttributes["http.request.method"] ?? "",
               route: httpAttributes["http.route"] ?? "",
               status,
-              durationMs: ended - started,
+              durationMs,
             },
-            ended,
+            nowMono,
             secretValues(opts),
           ),
         );
@@ -152,7 +155,7 @@ export function createAxond(opts: AxondOptions): Hono<AxondEnv> {
               "axond.namespace": axond?.namespace?.id ?? "",
               "axond.subject": axond?.subject ?? "",
               "gen_ai.request.model": axond?.alias ?? "",
-              ...serverSpanAttributes(axond, ended),
+              ...serverSpanAttributes(axond, nowMono),
             },
             secretValues(opts),
           );
@@ -161,8 +164,8 @@ export function createAxond(opts: AxondOptions): Hono<AxondEnv> {
             {
               name: "http.server.request",
               trace,
-              startMs: started,
-              endMs: ended,
+              startMs: startedWallMs,
+              endMs: endedWallMs,
               attributes,
               error: status >= 500,
             },
@@ -381,7 +384,7 @@ function createContext(c: Context<AxondEnv>, opts: AxondOptions): MutableContext
   const requestId = header && /^[A-Za-z0-9._:-]{1,128}$/.test(header) ? header : mintRequestId();
   const ctx: MutableContext = {
     requestId,
-    startedMs: Date.now(),
+    startedMs: performance.now(),
     route: "other",
     body: new ByteRequestBody(c.req.raw, opts.maxRequestBytes ?? DEFAULT_MAX_REQUEST),
     authenticated: false,
@@ -758,7 +761,7 @@ async function dispatch(
   const fallback =
     record.allowPlatformFallback || !record.fromConfig ? opts.defaultNamespace : null;
   const pinned = axond.route === "responses";
-  const now = opts.clock?.() ?? Date.now();
+  const now = opts.clock?.() ?? performance.now();
   const maxStreamDurationMs = ceiling(opts.maxStreamDurationMs, DEFAULT_MAX_STREAM_DURATION_MS);
   const maxStreamBytes = ceiling(opts.maxStreamBytes, DEFAULT_MAX_STREAM_BYTES);
   const policy = credentialPolicy(opts.credentialPool);
@@ -779,13 +782,13 @@ async function dispatch(
   const stream = Boolean(payload["stream"]);
   const previous = payload["previous_response_id"];
   const continuation = pinned && typeof previous === "string" && previous.length > 0;
-  const clock = opts.clock ?? Date.now;
+  const clock = opts.clock ?? (() => performance.now());
   const deadlineAt = failoverDeadline(clock(), opts.transport?.overallTimeoutMs ?? 30_000);
   const targetCap = targetAttemptCap(pinned, opts.transport?.maxAttempts);
   if (!Number.isInteger(targetCap) || targetCap < 1) {
     throw new GatewayFailure("bad_request", 400, "failover.max_attempts must be an integer of at least 1");
   }
-  const walkStarted = Date.now();
+  const walkStarted = performance.now();
   let streamClock: number | null = null;
   let upstreamTtftRecorded = false;
   const noteDownstreamFirstToken = (elapsedMs: number) => {
@@ -840,7 +843,8 @@ async function dispatch(
       );
     }
     const headers = headersFor(credential);
-    const attemptStarted = Date.now();
+    const attemptStarted = performance.now();
+    const attemptWallMs = Date.now();
     if (stream && streamClock === null) {
       streamClock = attemptStarted;
     }
@@ -1037,7 +1041,7 @@ async function dispatch(
       });
       if (!stream) {
         noteServed(axond, opts, credential);
-        axond.ttftMs = Math.max(0, Date.now() - walkStarted);
+        axond.ttftMs = Math.max(0, Math.round(performance.now() - walkStarted));
         scheduleSettle(opts, axond, upstream.usage, "ok", c.req.raw);
       } else {
         noteServed(axond, opts, credential);
@@ -1045,7 +1049,7 @@ async function dispatch(
       if (!stream) {
         noteCredentialSuccess(pools, credential.namespace, provider.id, credential.id);
       }
-      noteAttempt(c, opts, axond, credential, attempt, attemptStarted, "ok", false, walk.parked, "served", null, !stream);
+      noteAttempt(c, opts, axond, credential, attempt, attemptStarted, attemptWallMs, "ok", false, walk.parked, "served", null, !stream);
       break;
     } catch (error) {
       lastError = error;
@@ -1062,6 +1066,7 @@ async function dispatch(
         credential,
         attempt,
         attemptStarted,
+        attemptWallMs,
         "error",
         true,
         walk.parked,
@@ -1141,7 +1146,8 @@ function noteAttempt(
   axond: MutableContext,
   credential: CredentialConfig,
   attempt: number,
-  startedMs: number,
+  startedMonoMs: number,
+  startedWallMs: number,
   status: string,
   error: boolean,
   parked: readonly CredentialConfig[],
@@ -1157,7 +1163,7 @@ function noteAttempt(
   const attemptTrace = childTrace(parent);
   const source = credential.namespace === opts.defaultNamespace ? "platform" : "byok";
   const secrets = secretValues(opts);
-  const latencyMs = String(Date.now() - startedMs);
+  const latencyMs = String(Math.max(0, Math.round(performance.now() - startedMonoMs)));
   const attributes = sanitizeAttributes(
     {
       "axond.attempt": String(attempt),
@@ -1189,7 +1195,7 @@ function noteAttempt(
   spans.push({
     name: "axond.upstream.attempt",
     trace: attemptTrace,
-    startMs: startedMs,
+    startMs: startedWallMs,
     endMs: Date.now(),
     kind: 1,
     error,
@@ -1197,10 +1203,10 @@ function noteAttempt(
   });
   if (attempt === 0) {
     for (let index = 0; index < parked.length; index += 1) {
-      noteLease(spans, attemptTrace, opts, parked[index]!, index, "parked", startedMs);
+      noteLease(spans, attemptTrace, opts, parked[index]!, index, "parked", startedWallMs);
     }
   }
-  noteLease(spans, attemptTrace, opts, credential, parked.length + attempt, lease, startedMs);
+  noteLease(spans, attemptTrace, opts, credential, parked.length + attempt, lease, startedWallMs);
   requestAttempts.set(c.req.raw, spans);
 }
 
@@ -1245,12 +1251,12 @@ async function publishTelemetry(opts: AxondOptions, spans: readonly ExportedSpan
   try {
     await postOtlp(target.endpoint, "traces", tracePayload(spans, resource), fetchImpl);
     const points = opts.metrics?.points;
-    const now = Date.now();
+    const now = performance.now();
     const state = metricExportStates.get(opts) ?? {};
     metricExportStates.set(opts, state);
     if (opts.metrics && points && points.length > 0 && !state.inflight && (state.deliveredAt === undefined || now - state.deliveredAt >= METRIC_EXPORT_INTERVAL_MS)) {
       state.inflight = postOtlp(target.endpoint, "metrics", metricPayload(points, resource, spans[0]!.endMs), fetchImpl);
-      try { await state.inflight; state.deliveredAt = Date.now(); }
+      try { await state.inflight; state.deliveredAt = performance.now(); }
       finally { state.inflight = undefined; }
     }
   } catch {
@@ -1291,7 +1297,7 @@ function recordSettlementMetrics(
     "axond.status": status,
   };
   opts.metrics.record("axond.request.count", 1, attributes);
-  opts.metrics.record("axond.request.duration", Math.max(0, Date.now() - axond.startedMs), attributes);
+  opts.metrics.record("axond.request.duration", Math.max(0, Math.round(performance.now() - axond.startedMs)), attributes);
   if (axond.ttftMs !== null) {
     opts.metrics.record("axond.request.time_to_first_token", axond.ttftMs, attributes);
   }
@@ -1414,7 +1420,7 @@ function requestLog(
   record.cache_write_tokens = settlement.usage.cacheWriteTokens.toString();
   record.output_tokens = settlement.usage.outputTokens.toString();
   record.cost_microdollars = settlement.cost === null ? null : settlement.cost.toString();
-  record.latency_ms = Math.max(0, endedMs - axond.startedMs);
+  record.latency_ms = Math.max(0, Math.round(endedMs - axond.startedMs));
   if (axond.ttftMs !== null) {
     record.ttft_ms = axond.ttftMs;
   }
@@ -1445,7 +1451,7 @@ function serverSpanAttributes(axond: MutableContext | undefined, endedMs: number
   if (settlement.cost !== null) {
     attributes["axond.cost_microdollars"] = settlement.cost.toString();
   }
-  attributes["axond.latency_ms"] = String(Math.max(0, endedMs - axond.startedMs));
+  attributes["axond.latency_ms"] = String(Math.max(0, Math.round(endedMs - axond.startedMs)));
   if (axond.ttftMs !== null) {
     attributes["axond.ttft_ms"] = String(axond.ttftMs);
   }
@@ -1594,7 +1600,7 @@ async function settle(opts: AxondOptions, axond: MutableContext, usage: UsageTok
     priceBookChecksum: null,
     priceCatalog: null,
     signerKid: null,
-    latencyMs: Math.max(0, Date.now() - axond.startedMs),
+    latencyMs: Math.max(0, Math.round(performance.now() - axond.startedMs)),
     attempts: axond.upstreamAttempts,
     ...(axond.namespace ? { attrs: admittedAttrs(axond.namespace.attrs) } : {}),
   };
@@ -1653,7 +1659,7 @@ async function listCredentials(
   if (all && axond.namespace?.id !== opts.defaultNamespace) {
     throw new GatewayFailure("token_scope_insufficient", 403, "token scope does not authorize `credentials`");
   }
-  const now = opts.clock?.() ?? Date.now();
+  const now = opts.clock?.() ?? performance.now();
   const policy = credentialPolicy(opts.credentialPool);
   const caller = axond.namespace?.id ?? "";
   const credentials = opts.credentials ?? [];

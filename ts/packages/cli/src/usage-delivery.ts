@@ -129,10 +129,10 @@ export async function openUsageDelivery(input: {
       }
     },
     async flush(timeoutMs) {
-      const deadline = Date.now() + timeoutMs;
+      const deadline = performance.now() + timeoutMs;
       let complete = true;
       for (const writer of writers) {
-        const finished = await writer.flush(Math.max(0, deadline - Date.now()));
+        const finished = await writer.flush(Math.max(0, deadline - performance.now()));
         complete = complete && finished;
       }
       return complete;
@@ -327,7 +327,7 @@ export function createBufferedUsageSink(input: {
       }
       let settled = false;
       let failed = false;
-      const deadline = Date.now() + timeoutMs;
+      const deadline = performance.now() + timeoutMs;
       const work = chain.then(async () => {
         if (pending.length === 0) {
           failed = failedBatch;
@@ -347,7 +347,7 @@ export function createBufferedUsageSink(input: {
         await input.close?.();
         settled = true;
       });
-      await Promise.race([work.then(() => undefined), delay(Math.max(0, deadline - Date.now())).then(() => undefined)]);
+      await Promise.race([work.then(() => undefined), delay(Math.max(0, deadline - performance.now())).then(() => undefined)]);
       if (!settled) {
         noteDrop("shutdown", pending.length, "silent");
         input.metrics.record("axond.usage.flushes", 1, {
