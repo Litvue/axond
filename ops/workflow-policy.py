@@ -39,14 +39,16 @@ VERSION_COMMENT = re.compile(r"^(?:v\d+(?:\.\d+)*(?:-[0-9A-Za-z.]+)?|stable|mast
 # `^https://github\.com/.../release-please\.yml@(refs/heads/main|refs/tags/…)$`:
 # the signer identity has to stay anchored at both ends, or a modified copy of
 # the release workflow running from another ref would satisfy it.
-ANCHORED_IDENTITY = re.compile(r"^\s*SIGNER_IDENTITY:\s*\^.+\$\s*$")
-# The one file allowed to verify against a key instead of a certificate
-# identity. It signs a throwaway image in a local registry to prove the pinned
-# cosign still writes the documented signature format; nothing it verifies is a
-# release artifact. Naming the file keeps the exemption from being something any
-# future script can grant itself by minting a key pair — widening it is a review
-# of this list, which is the point.
-KEY_VERIFY_FILES = frozenset({"ops/check-cosign-format.sh"})
+IDENTITY_KEY = re.compile(r"^\s*(?P<name>SIGNER_IDENTITY|COSIGN_IDENTITY_REGEXP):\s*(?P<value>.*?)\s*$")
+ANCHORED_IDENTITY = re.compile(r"""^['"]?(?:\(\?[imsu]+\))?\^.+\$['"]?$""")
+COSIGN_VERIFY = re.compile(r"""(?:^|[\s;&|(])(?:"?\$\{?cosign\}?"?|cosign)\s+verify(?:-blob)?\b""")
+RAW_COSIGN_DOWNLOAD = re.compile(r"https://github\.com/sigstore/cosign/releases/download/")
+# The scripts allowed to verify against a key instead of a certificate identity:
+# `ops/check-cosign-format.sh` signs a throwaway image in a local registry, and
+# `ts/scripts/sign-artifact.sh` verifies its ephemeral key-mode signature in CI
+# (keyless mode still passes certificate flags). Neither may verify an external
+# key — only a public key generated inside the same script.
+KEY_VERIFY_FILES = frozenset({"ops/check-cosign-format.sh", "ts/scripts/sign-artifact.sh"})
 
 ACTIONS_ENDURANCE_WORKFLOW = ".github/workflows/endurance.yml"
 ACTIONS_ENDURANCE_MAX_JOB_MINUTES = 15
@@ -63,11 +65,16 @@ def workflows(root: Path) -> list[Path]:
 def verifier_scripts(root: Path) -> list[Path]:
     """The shell the workflows call, where the `cosign verify` invocations live.
 
-    A workflow step that runs `ops/verify-image-evidence.sh` is as much part of
-    the release's signature verification as an inline `run:` block, so the
-    identity restriction has to be checked where the command actually is.
+    A workflow step that runs `ops/verify-image-evidence.sh` or
+    `ts/scripts/sign-artifact.sh` is as much part of signature verification as an
+    inline `run:` block, so the identity restriction has to be checked where the
+    command actually is.
     """
-    return sorted(p for p in (root / "ops").glob("*.sh") if p.is_file())
+    paths: list[Path] = []
+    for folder in (root / "ops", root / "ts" / "scripts"):
+        if folder.is_dir():
+            paths.extend(p for p in folder.glob("*.sh") if p.is_file())
+    return sorted(paths)
 
 
 def check_pins(text: str, relative: str) -> tuple[list[str], list[tuple[str, str, str, str]]]:
@@ -164,10 +171,15 @@ def minted_public_keys(text: str) -> set[str]:
     keys = {
         f"{unquote(match.group(1))}.pub"
         for match in re.finditer(
-            r"cosign generate-key-pair[^\n]*--output-key-prefix[= ]+(\S+)", code
+            r"""(?:"?\$\{?cosign\}?"?|cosign)\s+generate-key-pair[^\n]*--output-key-prefix[= ]+(\S+)""",
+            code,
         )
     }
-    # `pub="$work/canary.pub"` refers to the same file as the prefix does.
+    # `pub="$work/canary.pub"` and `cp "$work/cosign.pub" "$out/$base.pub"`
+    # refer to the same minted key as the generated prefix does.
+    for match in re.finditer(r"^\s*cp\s+(\S+)\s+(\S+)\s*$", code, re.MULTILINE):
+        if unquote(match.group(1)) in keys:
+            keys.add(unquote(match.group(2)))
     for match in re.finditer(r"^\s*(\w+)=(\S+)\s*$", code, re.MULTILINE):
         if unquote(match.group(2)) in keys:
             keys |= {f"${match.group(1)}", f"${{{match.group(1)}}}"}
@@ -175,7 +187,8 @@ def minted_public_keys(text: str) -> set[str]:
 
 
 def check_cosign_verify(text: str, relative: str) -> list[str]:
-    """Every `cosign verify` restricts who the signature must come from.
+    """Every `cosign verify` / `verify-blob` restricts who the signature must come from,
+    and workflows install cosign through the pinned `sigstore/cosign-installer` action.
 
     Keyless verification without both certificate flags accepts any Fulcio
     certificate, so it proves only that *someone* signed the artifact. `--key`
@@ -192,7 +205,16 @@ def check_cosign_verify(text: str, relative: str) -> list[str]:
     minted = minted_public_keys(text) if relative in KEY_VERIFY_FILES else set()
     for index, line in enumerate(lines):
         # A shell comment discussing the command is prose, not an invocation.
-        if "cosign verify" not in line or line.lstrip().startswith("#"):
+        if line.lstrip().startswith("#"):
+            continue
+        if RAW_COSIGN_DOWNLOAD.search(line):
+            failures.append(
+                f"{relative}:{index + 1}: unverified cosign binary download; install "
+                "cosign through the SHA-pinned `sigstore/cosign-installer` action with "
+                "`cosign-release: v2.5.2`"
+            )
+            continue
+        if not COSIGN_VERIFY.search(line):
             continue
         block = command_block(lines, index)
         # The certificate flags are the rule, so a command carrying them passes
@@ -225,21 +247,39 @@ def check_signer_identity(text: str, relative: str) -> list[str]:
     """Keyless verification stays bound to this workflow's own identity."""
     failures: list[str] = []
     lines = text.splitlines()
+    has_anchored_signer_identity = False
     # Every declaration is checked, not just the first: a job-level `env:` entry
     # shadows the workflow-level one, so an unanchored override widens what
     # `cosign verify` accepts even when an anchored line remains in the file.
+    pending_refs: list[int] = []
     for number, line in enumerate(lines, 1):
         # A comment discussing the setting configures nothing, and these workflows
         # explain the identity in prose next to it.
-        if "SIGNER_IDENTITY:" not in line or line.lstrip().startswith("#"):
+        if line.lstrip().startswith("#"):
             continue
-        if ANCHORED_IDENTITY.match(line):
+        match = IDENTITY_KEY.match(line)
+        if match is None:
+            continue
+        name, value = match.group("name"), match.group("value")
+        if name == "COSIGN_IDENTITY_REGEXP" and value == "${{ env.SIGNER_IDENTITY }}":
+            pending_refs.append(number)
+            continue
+        if ANCHORED_IDENTITY.match(value):
+            if name == "SIGNER_IDENTITY":
+                has_anchored_signer_identity = True
             continue
         failures.append(
-            f"{relative}:{number}: SIGNER_IDENTITY must be an anchored regular "
+            f"{relative}:{number}: {name} must be an anchored regular "
             "expression (`^…$`), so it cannot match a copy of the workflow on "
             "another ref"
         )
+    for number in pending_refs:
+        if not has_anchored_signer_identity:
+            failures.append(
+                f"{relative}:{number}: COSIGN_IDENTITY_REGEXP references "
+                "env.SIGNER_IDENTITY, which is not declared with an anchored "
+                "regular expression (`^…$`) in this workflow"
+            )
     return failures
 
 
@@ -540,6 +580,38 @@ def self_test() -> list[str]:
             + "jobs:\n  a:\n    steps:\n      - run: cosign verify ghcr.io/o/r@sha256:x\n",
             "--certificate-identity-regexp",
         ),
+        (
+            "an unanchored COSIGN_IDENTITY_REGEXP",
+            SELF_TEST_PERMISSIONS
+            + 'jobs:\n  a:\n    env:\n      COSIGN_IDENTITY_REGEXP: "(?i)https://github.com/o/r/w.yml@refs/tags/v.*"\n',
+            "anchored regular",
+        ),
+        (
+            "an anchored COSIGN_IDENTITY_REGEXP",
+            SELF_TEST_PERMISSIONS
+            + "jobs:\n  a:\n    env:\n      COSIGN_IDENTITY_REGEXP: ^(?i)https://github\\.com/o/r/w\\.yml@refs/tags/v.*$\n",
+            "",
+        ),
+        (
+            "COSIGN_IDENTITY_REGEXP referencing an undeclared SIGNER_IDENTITY",
+            SELF_TEST_PERMISSIONS
+            + "jobs:\n  a:\n    env:\n      COSIGN_IDENTITY_REGEXP: ${{ env.SIGNER_IDENTITY }}\n",
+            "not declared",
+        ),
+        (
+            "COSIGN_IDENTITY_REGEXP referencing an anchored SIGNER_IDENTITY",
+            SELF_TEST_PERMISSIONS
+            + "env:\n  SIGNER_IDENTITY: ^https://github\\.com/o/r@refs/tags/v.*$\n"
+            "jobs:\n  a:\n    env:\n      COSIGN_IDENTITY_REGEXP: ${{ env.SIGNER_IDENTITY }}\n",
+            "",
+        ),
+        (
+            "an unverified curl cosign download",
+            SELF_TEST_PERMISSIONS
+            + "jobs:\n  a:\n    steps:\n"
+            "      - run: curl -fsSL -o /tmp/cosign https://github.com/sigstore/cosign/releases/download/v2.5.2/cosign-linux-amd64\n",
+            "sigstore/cosign-installer",
+        ),
     ]
     problems: list[str] = []
 
@@ -737,9 +809,11 @@ def self_test() -> list[str]:
         )
         for name in sorted(KEY_VERIFY_FILES):
             canary = root / name
+            canary.parent.mkdir(parents=True, exist_ok=True)
             canary.write_text(
-                minted + 'cosign verify --key "$PUB" "$IMAGE" >/dev/null\n'
-                'cosign verify --key "$PUB" "$INDEX" >/dev/null\n',
+                minted + 'cp "$WORK/k.pub" "$OUT/copied.pub"\n'
+                'cosign verify --key "$PUB" "$IMAGE" >/dev/null\n'
+                '"$cosign" verify-blob --key "$OUT/copied.pub" "$INDEX" >/dev/null\n',
                 encoding="utf-8",
             )
             if check(root):
@@ -802,6 +876,17 @@ def self_test() -> list[str]:
                 "self-test: a script outside KEY_VERIFY_FILES exempted itself by "
                 "generating a key pair"
             )
+        ts_scripts = root / "ts" / "scripts"
+        ts_scripts.mkdir(parents=True, exist_ok=True)
+        ts_verify = ts_scripts / "unrestricted.sh"
+        ts_verify.write_text('"$cosign" verify-blob "$ARTIFACT"\n', encoding="utf-8")
+        if not any(
+            "--certificate-identity-regexp" in failure for failure in check(root)
+        ):
+            problems.append(
+                "self-test: an unrestricted verify-blob in ts/scripts/ was not rejected"
+            )
+        ts_verify.unlink()
     release = runpy.run_path(str(Path(__file__).with_name("check-release-config.py")))
     release["ts_release_self_test"]()
     return problems
@@ -827,7 +912,7 @@ def main(argv: list[str]) -> int:
         return 1
     print(
         f"workflow policy passed ({len(workflows(ROOT))} workflows, "
-        f"{len(verifier_scripts(ROOT))} ops scripts)"
+        f"{len(verifier_scripts(ROOT))} shell scripts)"
     )
     return 0
 
